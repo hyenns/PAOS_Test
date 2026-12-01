@@ -20,7 +20,7 @@ from selenium.webdriver.support.ui import WebDriverWait, Select
 from selenium.webdriver.support import expected_conditions as EC
 from selenium.webdriver.common.action_chains import ActionChains
 from selenium.webdriver.common.keys import Keys
-from selenium.common.exceptions import TimeoutException
+from selenium.common.exceptions import TimeoutException, NoAlertPresentException, UnexpectedAlertPresentException
 from webdriver_manager.chrome import ChromeDriverManager
 
 IROS_URL = "https://www.iros.go.kr"
@@ -43,6 +43,10 @@ def make_event(event_type: str, **payload: Any) -> dict[str, Any]:
 
 class IrosLoginRequiredError(RuntimeError):
     """인터넷등기소 로그인 세션이 없거나 만료된 경우 사용합니다."""
+
+
+class IrosSearchInterruptedError(RuntimeError):
+    """검색 실패를 완료 처리하지 않고 저장된 지점에서 안전하게 종료합니다."""
 
 
 _IROS_LOGIN_DRIVER = None
@@ -1369,47 +1373,115 @@ def get_visible_company_search_rows(driver: webdriver.Chrome, search_value: str)
     return matched_rows
 
 
-def _close_company_search_popup_if_present(driver: webdriver.Chrome) -> None:
-    """상호검색 중 표시되는 확인 팝업이 있으면 닫습니다."""
+def _classify_iros_search_message(text: str) -> str:
+    """명시적으로 표시된 안내만 분류하며, 결과 지연을 로그인 만료로 단정하지 않습니다."""
+    compact = re.sub(r"\s+", "", str(text or "")).lower()
+    if any(phrase in compact for phrase in (
+        "로그인이필요", "로그인후이용", "다시로그인해주세요", "다시로그인하여",
+        "다시로그인하시", "로그인시간이초과", "로그인시간초과", "로그인시간이만료",
+        "로그인세션이만료", "세션이만료", "세션만료", "세션시간초과",
+        "로그인유효시간이", "로그인정보가없", "로그인정보가만료",
+    )):
+        return "login"
+    if any(phrase in compact for phrase in (
+        "비정상적인접근", "비정상적인요청", "자동화된접근", "접근이차단",
+        "접근이제한", "이용이제한되었습니다", "요청이너무많", "요청횟수초과",
+        "서비스이용이제한", "보안프로그램설치가필요", "too many requests".replace(" ", ""),
+    )):
+        return "restricted"
+    if any(phrase in compact for phrase in (
+        "검색결과가없습니다", "조회된결과가없습니다", "조회결과가없습니다",
+        "검색된결과가없습니다",
+    )):
+        return "empty"
+    return "unknown"
+
+
+def _raise_iros_search_notice(text: str) -> None:
+    state = _classify_iros_search_message(text)
+    if state == "login":
+        raise IrosLoginRequiredError(
+            "인터넷등기소에 로그인 만료 또는 재로그인 안내가 표시되었습니다."
+        )
+    if state == "restricted":
+        raise IrosSearchInterruptedError(
+            "인터넷등기소의 이용 제한 또는 보안 안내가 확인되어 검색을 중단했습니다. "
+            "Chrome 창에서 공식 안내를 확인해 주세요."
+        )
+
+
+def check_iros_search_state(driver: webdriver.Chrome, *, check_popup: bool = True) -> bool:
+    """검색 중 인증/보안 안내를 확인합니다. 명시적 결과 없음 팝업만 닫습니다.
+
+    True는 현재 검색에 대해 결과 없음 팝업을 확인했다는 뜻입니다.
+    그 외 안내는 자동으로 닫거나 재시도하지 않습니다.
+    """
     try:
-        popup_buttons = driver.find_elements(
+        alert = driver.switch_to.alert
+    except NoAlertPresentException:
+        alert = None
+    if alert is not None:
+        text = alert.text or ""
+        _raise_iros_search_notice(text)
+        if _classify_iros_search_message(text) == "empty":
+            alert.accept()
+            return True
+        raise IrosSearchInterruptedError(
+            "등기소에 확인이 필요한 안내창이 열려 있습니다. Chrome 창에서 직접 확인해 주세요."
+        )
+
+    # 화면에 보이는 텍스트 및 로그인 입력창만 검사합니다. 입력된 계정정보는 읽지 않습니다.
+    try:
+        snapshot = driver.execute_script("""
+            return {
+                url: location.href,
+                text: document.body ? document.body.innerText : '',
+                passwordVisible: Array.from(document.querySelectorAll('input[type=password]'))
+                    .some(el => el.getClientRects().length && getComputedStyle(el).visibility !== 'hidden')
+            };
+        """) or {}
+    except UnexpectedAlertPresentException as exc:
+        _raise_iros_search_notice(getattr(exc, "alert_text", "") or "")
+        raise IrosSearchInterruptedError("등기소에 안내창이 표시되어 검색을 중단했습니다. Chrome 창을 확인해 주세요.") from exc
+
+    _raise_iros_search_notice(snapshot.get("text", ""))
+    url = str(snapshot.get("url", ""))
+    parts = urlsplit(url)
+    host = (parts.hostname or "").lower()
+    if host != "iros.go.kr" and not host.endswith(".iros.go.kr"):
+        raise IrosSearchInterruptedError("인터넷등기소 공식 검색 화면을 벗어났습니다. Chrome 창을 확인해 주세요.")
+    if snapshot.get("passwordVisible") or any(token in (parts.path + "#" + parts.fragment).lower() for token in ("login", "signin", "memberlogin")):
+        raise IrosLoginRequiredError("인터넷등기소 로그인 화면으로 이동했습니다. 다시 로그인해 주세요.")
+
+    if check_popup:
+        buttons = driver.find_elements(
             By.XPATH,
             "//a[contains(text(), '확인') and contains(@class, 'btn solid medium color-main')]",
         )
-        for popup_button in popup_buttons:
-            try:
-                if popup_button.is_displayed():
-                    driver.execute_script("arguments[0].click();", popup_button)
-                    time.sleep(0.1)
-                    return
-            except Exception:
+        for button in buttons:
+            if not button.is_displayed():
                 continue
-    except Exception:
-        pass
+            # 버튼과 가까운 컨테이너에서 팝업의 문구만 확인합니다. 전체 페이지로 확장하지 않습니다.
+            text = driver.execute_script("""
+                let el = arguments[0].parentElement;
+                for (let i = 0; el && i < 6 && el !== document.body; i++, el = el.parentElement) {
+                    const t = (el.innerText || '').trim();
+                    if (t.length > 4 && t.length <= 600 && /[가-힣]/.test(t.replace(/확인|취소|닫기/g, ''))) return t;
+                }
+                return '';
+            """, button) or ""
+            _raise_iros_search_notice(text)
+            if _classify_iros_search_message(text) == "empty":
+                button.click()
+                return True
+            raise IrosSearchInterruptedError("등기소에 확인이 필요한 안내창이 표시되었습니다. Chrome 창에서 직접 확인해 주세요.")
+    return False
 
 
 def _visible_company_no_result_message(driver: webdriver.Chrome) -> bool:
-    """현재 화면에 실제로 보이는 '검색결과 없음' 메시지가 있는지 확인합니다."""
-    messages = [
-        "검색결과가 없습니다",
-        "조회된 결과가 없습니다",
-        "검색 결과가 없습니다",
-    ]
-    for message in messages:
-        try:
-            elements = driver.find_elements(
-                By.XPATH,
-                f"//*[contains(normalize-space(.), '{message}')]",
-            )
-            for element in elements:
-                try:
-                    if element.is_displayed():
-                        return True
-                except Exception:
-                    continue
-        except Exception:
-            continue
-    return False
+    """기존 검색 결과 없음 문구를 확인합니다."""
+    text = driver.find_element(By.TAG_NAME, "body").text or ""
+    return _classify_iros_search_message(text) == "empty"
 
 
 def wait_for_company_search_rows(
@@ -1417,24 +1489,22 @@ def wait_for_company_search_rows(
     search_value: str,
     timeout: float,
 ) -> tuple[list, bool]:
-    """현재 검색어 결과를 짧은 간격으로 확인합니다.
-
-    결과가 나타나면 timeout을 다 채우지 않고 즉시 반환합니다.
-    반환값 두 번째 값은 '검색결과 없음' 메시지가 실제로 확인됐는지 여부입니다.
-    """
-    deadline = time.time() + timeout
-    while time.time() < deadline:
-        _close_company_search_popup_if_present(driver)
-
+    """검색 중 로그인/안내창을 감시하고, 정상 결과가 나타나면 즉시 반환합니다."""
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        if check_iros_search_state(driver):
+            return [], True
         rows = get_visible_company_search_rows(driver, search_value)
         if rows:
+            # 결과 읽기 중 인증 안내가 발생한 경우에도 완료 처리하지 않습니다.
+            if check_iros_search_state(driver):
+                return [], True
             return rows, False
-
         if _visible_company_no_result_message(driver):
             return [], True
-
         time.sleep(0.2)
-
+    if check_iros_search_state(driver):
+        return [], True
     return [], False
 
 
@@ -1474,6 +1544,8 @@ def run_iros_crawler_events(
     driver = None
     browser_lock_acquired = False
     using_live_login_driver = False
+    current_no = 0
+    company = ""
     try:
         # 동일 로그인 브라우저를 동시에 두 요청이 조작하지 못하도록 막습니다.
         browser_lock_acquired = _IROS_BROWSER_USE_LOCK.acquire(blocking=False)
@@ -1535,6 +1607,7 @@ def run_iros_crawler_events(
             current_no = idx + 1
             try:
                 yield log(f"🔎 [{current_no}/{total}] {company} 검색 중...")
+                check_iros_search_state(driver)
 
                 if search_mode == "registration":
                     search_value = normalize_registration_number(company)
@@ -1560,6 +1633,9 @@ def run_iros_crawler_events(
                     time.sleep(0.5)
                     deadline = time.time() + 8.0
                     while time.time() < deadline:
+                        if check_iros_search_state(driver):
+                            no_result = True
+                            break
                         body_text = driver.find_element(By.TAG_NAME, "body").text
                         current_signature = registration_result_signature(driver)
 
@@ -1575,11 +1651,14 @@ def run_iros_crawler_events(
                         time.sleep(0.25)
 
                     if not per_rows:
-                        status_text = "검색결과 없음" if no_result else "검색 결과 갱신 확인 실패"
-                        yield log(f"⏭️ [{current_no}/{total}] {company} — {status_text}")
+                        check_iros_search_state(driver)
+                        if not no_result:
+                            raise IrosSearchInterruptedError("등록번호 검색 결과 갱신을 확인하지 못했습니다.")
+                        yield log(f"⏭️ [{current_no}/{total}] {company} — 검색결과 없음")
                         yield make_event("progress", current=current_no, total=total, result_count=len(results))
                         continue
 
+                    check_iros_search_state(driver)
                     merge_columns(per_columns)
                     results.extend(per_rows)
                     yield make_event("checkpoint_rows", rows=per_rows, offset=len(results) - len(per_rows), columns=result_columns.copy())
@@ -1591,6 +1670,8 @@ def run_iros_crawler_events(
                 # 1차 검색은 최대 5초까지만 확인하되 결과가 뜨는 즉시 다음 단계로 넘어갑니다.
                 # 정상 데이터인데 화면 갱신이 늦은 경우에는 같은 검색어로 1회만 재검색하고
                 # 추가 최대 4초 동안 확인합니다.
+                # 검색창이 화면 갱신으로 교체되었을 수도 있으므로 매번 현재 요소를 확인합니다.
+                search_box = wait.until(_company_search_input_visible)
                 set_company_search_input(driver, search_box, company)
 
                 search_button = wait.until(
@@ -1610,7 +1691,9 @@ def run_iros_crawler_events(
                 # '검색결과 없음'이 명확히 뜬 경우에는 불필요한 재검색을 하지 않습니다.
                 # 결과가 늦게 갱신된 것으로 보이는 경우에만 동일 검색어로 1회 재시도합니다.
                 if not rows and not explicit_no_result:
+                    check_iros_search_state(driver)
                     yield log(f"↻ [{current_no}/{total}] {company} — 결과 확인이 늦어 1회 재검색합니다.")
+                    search_box = wait.until(_company_search_input_visible)
                     set_company_search_input(driver, search_box, company)
                     search_button = wait.until(
                         EC.element_to_be_clickable(
@@ -1625,8 +1708,10 @@ def run_iros_crawler_events(
                     )
 
                 if not rows:
-                    status_text = "검색결과 없음" if explicit_no_result else "검색 결과 확인 실패"
-                    yield log(f"⏭️ [{current_no}/{total}] {company} — {status_text}")
+                    check_iros_search_state(driver)
+                    if not explicit_no_result:
+                        raise IrosSearchInterruptedError("재검색 후에도 검색 결과를 확인하지 못했습니다. 원인을 확인하기 전에는 다음 기업으로 넘어가지 않습니다.")
+                    yield log(f"⏭️ [{current_no}/{total}] {company} — 검색결과 없음")
                     yield make_event("progress", current=current_no, total=total, result_count=len(results))
                     continue
 
@@ -1662,15 +1747,25 @@ def run_iros_crawler_events(
                     except Exception:
                         continue
 
+                check_iros_search_state(driver)
+                if count == 0:
+                    raise IrosSearchInterruptedError("결과행은 있으나 유효한 기업정보를 읽지 못했습니다.")
                 yield log(f"✅ [{current_no}/{total}] {company} — {count}건")
                 yield make_event("progress", current=current_no, total=total, result_count=len(results))
 
-            except TimeoutException:
-                yield log(f"❌ [{current_no}/{total}] {company} — 조회 시간 초과")
-                yield make_event("progress", current=current_no, total=total, result_count=len(results))
-            except Exception as e:
-                yield log(f"❌ [{current_no}/{total}] {company} — 조회 실패: {str(e)[:100]}")
-                yield make_event("progress", current=current_no, total=total, result_count=len(results))
+            except (IrosLoginRequiredError, IrosSearchInterruptedError):
+                # 실패한 검색값에 대해 progress를 내보내지 않아 중간저장 '남은 검색값'에 포함됩니다.
+                raise
+            except UnexpectedAlertPresentException as exc:
+                _raise_iros_search_notice(getattr(exc, "alert_text", "") or "")
+                raise IrosSearchInterruptedError("등기소 안내창으로 검색이 중단되었습니다. Chrome 창을 확인해 주세요.") from exc
+            except TimeoutException as exc:
+                check_iros_search_state(driver)
+                raise IrosSearchInterruptedError("등기소 검색 화면 응답 시간이 초과되었습니다.") from exc
+            except Exception as exc:
+                # 확인되지 않은 검색을 완료 처리하지 않습니다.
+                check_iros_search_state(driver)
+                raise IrosSearchInterruptedError(f"등기소 조회 실패 ({type(exc).__name__}). Chrome 창을 확인해 주세요.") from exc
 
         if search_mode == "company" and results:
             status_has_value = any(
@@ -1693,18 +1788,22 @@ def run_iros_crawler_events(
             logs=logs.copy(),
         )
 
-    except IrosLoginRequiredError as e:
-        invalidate_iros_saved_session()
-        try:
-            if driver:
-                driver.set_window_position(50, 50)
-                driver.maximize_window()
-        except Exception:
-            pass
+    except (IrosLoginRequiredError, IrosSearchInterruptedError) as e:
+        login_required = isinstance(e, IrosLoginRequiredError)
+        if login_required:
+            invalidate_iros_saved_session()
+        position = f"[{current_no}/{total}] {company} — " if current_no else ""
+        guidance = (
+            "중간결과를 다운로드하고, 등기소 Chrome에서 직접 다시 로그인한 후 '로그인 완료'를 눌러 주세요."
+            if login_required else
+            "중간결과를 다운로드하고, Chrome에서 안내 및 검색 화면을 확인해 주세요."
+        )
+        message = f"{position}{e}\n{guidance}\n중간결과 엑셀의 '남은 검색값'으로 다시 시작할 수 있습니다."
+        yield log(f"⏸️ {position}{e}")
         yield make_event(
             "error",
-            code="IROS_LOGIN_REQUIRED",
-            message=str(e),
+            code="IROS_LOGIN_REQUIRED" if login_required else "IROS_SEARCH_INTERRUPTED",
+            message=message,
             logs=logs.copy(),
         )
     except TimeoutException as exc:
