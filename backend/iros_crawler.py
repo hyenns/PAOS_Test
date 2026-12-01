@@ -1389,6 +1389,14 @@ def _classify_iros_search_message(text: str) -> str:
         "서비스이용이제한", "보안프로그램설치가필요", "too many requests".replace(" ", ""),
     )):
         return "restricted"
+    # 상호에 숫자의 의미를 갖는 부분이 있는 경우의 일반 검색 확인 안내.
+    # 로그인/보안/이용 제한과 구별하고, 확인/취소 양쪽 설명이 모두 있는 경우만 허용합니다.
+    if all(phrase in compact for phrase in (
+        "입력한상호내에숫자의의미를갖는부분이있습니다",
+        "입력한그대로검색하려면[확인]을",
+        "숫자로다시입력하려면[취소]를",
+    )):
+        return "literal_company_name"
     if any(phrase in compact for phrase in (
         "검색결과가없습니다", "조회된결과가없습니다", "조회결과가없습니다",
         "검색된결과가없습니다",
@@ -1410,11 +1418,14 @@ def _raise_iros_search_notice(text: str) -> None:
         )
 
 
-def check_iros_search_state(driver: webdriver.Chrome, *, check_popup: bool = True) -> bool:
-    """검색 중 인증/보안 안내를 확인합니다. 명시적 결과 없음 팝업만 닫습니다.
+def check_iros_search_state(
+    driver: webdriver.Chrome, *, check_popup: bool = True, allow_literal_confirmation: bool = False,
+) -> bool | str:
+    """검색 중 인증/보안 안내를 확인합니다.
 
-    True는 현재 검색에 대해 결과 없음 팝업을 확인했다는 뜻입니다.
-    그 외 안내는 자동으로 닫거나 재시도하지 않습니다.
+    True: 결과 없음. 'literal_confirmed': 상호 원문 검색 확인을 눌렀으므로 계속 대기.
+    상호검색 결과 대기 중에만 명시적으로 허용된 일반 안내를 확인합니다.
+    다른 안내는 자동으로 닫지 않습니다.
     """
     try:
         alert = driver.switch_to.alert
@@ -1423,7 +1434,11 @@ def check_iros_search_state(driver: webdriver.Chrome, *, check_popup: bool = Tru
     if alert is not None:
         text = alert.text or ""
         _raise_iros_search_notice(text)
-        if _classify_iros_search_message(text) == "empty":
+        state = _classify_iros_search_message(text)
+        if allow_literal_confirmation and state == "literal_company_name":
+            alert.accept()
+            return "literal_confirmed"
+        if state == "empty":
             alert.accept()
             return True
         raise IrosSearchInterruptedError(
@@ -1462,16 +1477,35 @@ def check_iros_search_state(driver: webdriver.Chrome, *, check_popup: bool = Tru
             if not button.is_displayed():
                 continue
             # 버튼과 가까운 컨테이너에서 팝업의 문구만 확인합니다. 전체 페이지로 확장하지 않습니다.
-            text = driver.execute_script("""
+            popup = driver.execute_script(r"""
                 let el = arguments[0].parentElement;
-                for (let i = 0; el && i < 6 && el !== document.body; i++, el = el.parentElement) {
+                let nearest = '';
+                for (let i = 0; el && i < 8 && el !== document.body; i++, el = el.parentElement) {
                     const t = (el.innerText || '').trim();
-                    if (t.length > 4 && t.length <= 600 && /[가-힣]/.test(t.replace(/확인|취소|닫기/g, ''))) return t;
+                    if (t.length > 600) break;
+                    if (!nearest && t.length > 4 && /[가-힣]/.test(t.replace(/확인|취소|닫기/g, ''))) nearest = t;
+                    const compact = t.replace(/\s+/g, '');
+                    if (compact.includes('입력한상호내에숫자의의미를갖는부분이있습니다') &&
+                        compact.includes('입력한그대로검색하려면[확인]을') &&
+                        compact.includes('숫자로다시입력하려면[취소]를')) {
+                        // 확인/취소가 같은 작은 컨테이너 안에 있는지 검증합니다.
+                        const buttons = Array.from(el.querySelectorAll('a,button,[role=button]'));
+                        const visible = b => b.getClientRects().length && getComputedStyle(b).visibility !== 'hidden';
+                        const label = b => (b.innerText || '').trim();
+                        if (buttons.some(b => visible(b) && label(b) === '취소') &&
+                            buttons.filter(b => visible(b) && label(b) === '확인').length === 1 &&
+                            label(arguments[0]) === '확인') return {text: t, literalDialog: true};
+                    }
                 }
-                return '';
-            """, button) or ""
+                return {text: nearest, literalDialog: false};
+            """, button) or {}
+            text = popup.get("text", "")
             _raise_iros_search_notice(text)
-            if _classify_iros_search_message(text) == "empty":
+            state = _classify_iros_search_message(text)
+            if allow_literal_confirmation and state == "literal_company_name" and popup.get("literalDialog"):
+                button.click()
+                return "literal_confirmed"
+            if state == "empty":
                 button.click()
                 return True
             raise IrosSearchInterruptedError("등기소에 확인이 필요한 안내창이 표시되었습니다. Chrome 창에서 직접 확인해 주세요.")
@@ -1491,21 +1525,35 @@ def wait_for_company_search_rows(
 ) -> tuple[list, bool]:
     """검색 중 로그인/안내창을 감시하고, 정상 결과가 나타나면 즉시 반환합니다."""
     deadline = time.monotonic() + timeout
-    while time.monotonic() < deadline:
-        if check_iros_search_state(driver):
+    literal_confirmed = False
+    while True:
+        state = check_iros_search_state(driver, allow_literal_confirmation=not literal_confirmed)
+        if state == "literal_confirmed":
+            # 확인 클릭은 검색 완료가 아닙니다. 같은 검색어의 결과를 새로 기다립니다.
+            # 추가 대기/자동 확인은 한 번으로 제한합니다.
+            literal_confirmed = True
+            deadline = time.monotonic() + timeout
+            time.sleep(0.2)
+            continue
+        if state is True:
             return [], True
+        if time.monotonic() >= deadline:
+            return [], False
         rows = get_visible_company_search_rows(driver, search_value)
         if rows:
             # 결과 읽기 중 인증 안내가 발생한 경우에도 완료 처리하지 않습니다.
-            if check_iros_search_state(driver):
+            state = check_iros_search_state(driver, allow_literal_confirmation=not literal_confirmed)
+            if state == "literal_confirmed":
+                literal_confirmed = True
+                deadline = time.monotonic() + timeout
+                time.sleep(0.2)
+                continue
+            if state is True:
                 return [], True
             return rows, False
         if _visible_company_no_result_message(driver):
             return [], True
         time.sleep(0.2)
-    if check_iros_search_state(driver):
-        return [], True
-    return [], False
 
 
 def run_iros_crawler_events(
