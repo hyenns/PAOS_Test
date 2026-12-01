@@ -1319,43 +1319,111 @@ def set_company_search_input(driver: webdriver.Chrome, search_box, value: str) -
         raise RuntimeError(f"상호검색 입력값 반영 실패: {target}")
 
 
-def get_visible_company_search_rows(driver: webdriver.Chrome, search_value: str):
-    """현재 검색값과 상호가 맞는 상호검색 결과행을 반환합니다.
+def _company_result_snapshot(driver: webdriver.Chrome) -> dict:
+    """Read the visible search grid, never a page-wide 'no result' substring.
 
-    WebSquare는 이전 검색 결과 DOM을 숨겨둔 채 남기거나, 새 결과행을 렌더링하는 순간
-    Selenium의 is_displayed()가 False로 잡히는 경우가 있습니다. 따라서 표시 여부만으로
-    결과를 버리지 않고, 실제 상호(명칭)가 현재 검색값과 맞는지를 최종 기준으로 사용합니다.
-
-    기존 '*' 표시 행을 우선 사용하되, '*' 표시가 없는 정상 결과도 놓치지 않도록
-    같은 결과표의 전체 행을 fallback으로 함께 확인합니다.
+    DOM node identities distinguish a replaced grid from unchanged previous results.
+    A document token also detects a reload while an individual query is running.
     """
-    candidate_xpaths = [
-        "//td[@data-col_id='no']/span[normalize-space(text())='*']/parent::td/parent::tr",
-        "//td[@data-col_id='no']/parent::tr",
-    ]
+    return driver.execute_script(r"""
+        const norm = t => (t || '').replace(/[^가-힣a-zA-Z0-9]/g, '');
+        const emptyTexts = new Set(['검색결과가없습니다', '조회된결과가없습니다',
+            '조회결과가없습니다', '검색된결과가없습니다', '검색결과없음', '조회결과없음']);
+        const visible = el => {
+            if (!el || !el.getClientRects().length) return false;
+            for (let p = el; p; p = p.parentElement) {
+                const st = getComputedStyle(p);
+                if (p.hidden || p.getAttribute('aria-hidden') === 'true' || st.display === 'none' ||
+                    st.visibility === 'hidden' || st.visibility === 'collapse' || st.opacity === '0') return false;
+            }
+            return true;
+        };
+        const state = window.__worklabIrosResultSnapshot || (window.__worklabIrosResultSnapshot = {
+            documentId: String(performance.timeOrigin) + ':' + Math.random().toString(36).slice(2),
+            ids: new WeakMap(), next: 0
+        });
+        const id = el => {
+            if (!state.ids.has(el)) state.ids.set(el, ++state.next);
+            return state.ids.get(el);
+        };
+        const inputSelector = 'input[id*="conm_name_swrd"],input[type=password]';
+        const gridSelector = '[role=grid], [role=table], .w2grid, [id*="grid" i], [id*="grd" i], [class*="grid" i]';
+        const tables = Array.from(document.querySelectorAll('table')).filter(t => {
+            if (!visible(t)) return false;
+            if (t.querySelector('td[data-col_id="no"],th[data-col_id="no"]')) return true;
+            const h = norm(Array.from(t.querySelectorAll('thead th, tr th')).map(x => x.textContent).join(' '));
+            return h.includes('상호') && h.includes('법인등록번호');
+        });
+        const regions = new Set();
+        const rows = [];
+        const seen = new Set();
+        for (const table of tables) {
+            const grid = table.closest(gridSelector);
+            if (grid && !grid.querySelector(inputSelector)) regions.add(grid);
+            for (let el = table, depth = 0; el && el !== document.body && depth < 4; el = el.parentElement, depth++) {
+                if (el.querySelector(inputSelector)) break;
+                regions.add(el);
+            }
+            for (const row of table.querySelectorAll('tr')) {
+                if (row.closest('table') !== table || seen.has(row) || !visible(row)) continue;
+                const cells = Array.from(row.children).filter(c => c.tagName === 'TD');
+                if (cells.length < 4) continue; // no-result placeholder or heading
+                const values = cells.map(c => (c.innerText || c.textContent || '').trim());
+                if (!values.some(v => /[가-힣a-zA-Z0-9]/.test(v))) continue;
+                if (emptyTexts.has(norm(values.join(' ')))) continue;
+                seen.add(row);
+                rows.push({element: row, key: [id(row), values]});
+            }
+        }
+        // WebSquare may show a separate no-data overlay even when the table is empty.
+        // Only accept an exact visible message associated with a result region.
+        for (const grid of document.querySelectorAll(gridSelector)) {
+            if (!visible(grid) || grid.querySelector(inputSelector)) continue;
+            const marker = (grid.id || '') + ' ' + (typeof grid.className === 'string' ? grid.className : '');
+            if (/conm|result|search|no.?data|no.?result/i.test(marker)) regions.add(grid);
+        }
+        const empty = [];
+        const seenEmpty = new Set();
+        for (const region of regions) {
+            for (const el of [region, ...region.querySelectorAll('td,div,span,p,li,[role=status],[role=alert]')]) {
+                if (seenEmpty.has(el)) continue;
+                const raw = (el.textContent || '').trim();
+                if (raw.length > 80 || !emptyTexts.has(norm(raw)) || !visible(el)) continue;
+                // Use the innermost matching node rather than an entire wrapper.
+                if (Array.from(el.children).some(c => emptyTexts.has(norm(c.textContent)) && visible(c))) continue;
+                seenEmpty.add(el);
+                empty.push([id(el), norm(el.innerText || raw)]);
+            }
+        }
+        return {
+            document_id: state.documentId,
+            rows: rows.map(r => r.element),
+            row_key: rows.map(r => r.key),
+            empty_key: empty
+        };
+    """) or {}
 
-    candidates = []
-    seen_ids = set()
-    for xpath in candidate_xpaths:
-        for row in driver.find_elements(By.XPATH, xpath):
-            try:
-                row_id = getattr(row, "id", None) or str(id(row))
-                if row_id in seen_ids:
-                    continue
-                seen_ids.add(row_id)
-                candidates.append(row)
-            except Exception:
-                continue
 
+def _assert_company_document(snapshot: dict, expected_document: str) -> None:
+    if not expected_document or snapshot.get("document_id") != expected_document:
+        raise IrosSearchInterruptedError(
+            "등기소 Chrome 화면이 새로고침되거나 이동했습니다. "
+            "검색 옵션 및 현재 결과를 다시 확인해야 하므로 작업을 중단합니다."
+        )
+
+
+def get_visible_company_search_rows(driver: webdriver.Chrome, search_value: str, *, snapshot: dict | None = None):
+    """Read only the current visible grid rows; hidden previous results are excluded."""
+    if snapshot is None:
+        snapshot = _company_result_snapshot(driver)
     matched_rows = []
     seen_keys = set()
-    for row in candidates:
+    for row in snapshot.get("rows", []):
         try:
             header_map = get_iros_header_map(row)
             company_name = get_iros_cell_text(row, header_map, "상호(명칭)", 4)
             if not company_name_matches_search(search_value, company_name):
                 continue
-
             corp_reg_num = get_iros_cell_text(row, header_map, "법인등록번호", 5)
             company_address = get_iros_cell_text(row, header_map, "본점소재지", 6)
             dedupe_key = (
@@ -1367,10 +1435,21 @@ def get_visible_company_search_rows(driver: webdriver.Chrome, search_value: str)
                 continue
             seen_keys.add(dedupe_key)
             matched_rows.append(row)
+        except (IrosLoginRequiredError, IrosSearchInterruptedError, UnexpectedAlertPresentException):
+            raise
         except Exception:
             continue
-
     return matched_rows
+
+
+def _is_exact_company_empty_text(text: str) -> bool:
+    compact = re.sub(r"[^가-힣a-zA-Z0-9]", "", str(text or ""))
+    # A simple acknowledgement button may appear before or after the notice.
+    compact = re.sub(r"^확인|확인$", "", compact)
+    return compact in {
+        "검색결과가없습니다", "조회된결과가없습니다", "조회결과가없습니다",
+        "검색된결과가없습니다", "검색결과없음", "조회결과없음",
+    }
 
 
 def _classify_iros_search_message(text: str) -> str:
@@ -1473,6 +1552,7 @@ def _find_literal_company_dialog(driver: webdriver.Chrome) -> dict:
 def check_iros_search_state(
     driver: webdriver.Chrome, *, check_popup: bool = True, allow_literal_confirmation: bool = False,
     literal_confirmation_pending: bool = False,
+    exact_empty_notice: bool = False,
 ) -> bool | str:
     """검색 중 인증/보안 안내를 확인합니다.
 
@@ -1494,7 +1574,7 @@ def check_iros_search_state(
                 return "literal_confirmed"
             if literal_confirmation_pending:
                 return "literal_pending"
-        if state == "empty":
+        if state == "empty" and (not exact_empty_notice or _is_exact_company_empty_text(text)):
             alert.accept()
             return True
         raise IrosSearchInterruptedError(
@@ -1557,7 +1637,7 @@ def check_iros_search_state(
                 return nearest;
             """, button) or ""
             _raise_iros_search_notice(text)
-            if _classify_iros_search_message(text) == "empty":
+            if _classify_iros_search_message(text) == "empty" and (not exact_empty_notice or _is_exact_company_empty_text(text)):
                 button.click()
                 return True
             detail = " ".join(text.split())[:180]
@@ -1570,30 +1650,35 @@ def check_iros_search_state(
     return False
 
 
-def _visible_company_no_result_message(driver: webdriver.Chrome) -> bool:
-    """기존 검색 결과 없음 문구를 확인합니다."""
-    text = driver.find_element(By.TAG_NAME, "body").text or ""
-    return _classify_iros_search_message(text) == "empty"
-
-
 def wait_for_company_search_rows(
     driver: webdriver.Chrome,
     search_value: str,
     timeout: float,
     *,
+    baseline: dict,
     literal_already_confirmed: bool = False,
+    explicit_empty_notice: bool = False,
 ) -> tuple[list, bool]:
-    """검색 중 인증 안내를 감시하고 일반 상호 확인 후에는 같은 검색의 결과를 기다립니다."""
+    """Wait for a new visible result state after the current search submission.
+
+    An old empty message, an unchanged result grid or a nonmatching row cannot
+    establish that the current search returned no results.
+    """
     deadline = time.monotonic() + timeout
     literal_confirmed = literal_already_confirmed
+    last_key = None
+    stable_since = None
+    empty_cleared = False
     while True:
         state = check_iros_search_state(
             driver, allow_literal_confirmation=not literal_confirmed,
-            literal_confirmation_pending=literal_confirmed,
+            literal_confirmation_pending=literal_confirmed, exact_empty_notice=True,
         )
         if state == "literal_confirmed":
             literal_confirmed = True
             deadline = time.monotonic() + timeout
+            last_key = None
+            stable_since = None
             time.sleep(0.2)
             continue
         if state == "literal_pending":
@@ -1602,29 +1687,80 @@ def wait_for_company_search_rows(
             time.sleep(0.2)
             continue
         if state is True:
+            explicit_empty_notice = True
+            last_key = None
+            stable_since = None
+
+        snapshot = _company_result_snapshot(driver)
+        _assert_company_document(snapshot, baseline.get("document_id"))
+        row_key = snapshot.get("row_key", [])
+        empty_key = snapshot.get("empty_key", [])
+        if not empty_key:
+            empty_cleared = True
+        key = (row_key, empty_key)
+        now = time.monotonic()
+        if key != last_key:
+            last_key = key
+            stable_since = now
+        stable = stable_since is not None and now - stable_since >= 0.4
+
+        # Prefer actual fresh rows, even if a stale no-data label is still visible.
+        if stable and row_key and row_key != baseline.get("row_key", []):
+            rows = get_visible_company_search_rows(driver, search_value, snapshot=snapshot)
+            if rows:
+                final_state = check_iros_search_state(
+                    driver, allow_literal_confirmation=not literal_confirmed,
+                    literal_confirmation_pending=literal_confirmed, exact_empty_notice=True,
+                )
+                if final_state == "literal_confirmed":
+                    literal_confirmed = True
+                    deadline = time.monotonic() + timeout
+                    last_key = None
+                    stable_since = None
+                    time.sleep(0.2)
+                    continue
+                if final_state == "literal_pending":
+                    time.sleep(0.2)
+                    continue
+                final_snapshot = _company_result_snapshot(driver)
+                _assert_company_document(final_snapshot, baseline.get("document_id"))
+                if final_snapshot.get("row_key", []) == row_key:
+                    return rows, False
+                last_key = None
+                stable_since = None
+                continue
+
+        # An explicit popup or newly displayed grid message is only accepted when
+        # the currently visible grid contains no data rows. Never read body.text.
+        # An inline empty indicator can appear during a grid reload. Wait the
+        # full search window for rows before interpreting that indicator.
+        fresh_inline_empty = bool(empty_key and (
+            empty_key != baseline.get("empty_key", []) or empty_cleared
+        ))
+        if stable and not row_key and (explicit_empty_notice or (
+            now >= deadline and fresh_inline_empty
+        )):
             return [], True
-        if time.monotonic() >= deadline:
+
+        if now >= deadline:
             return [], False
-        rows = get_visible_company_search_rows(driver, search_value)
-        if rows:
-            state = check_iros_search_state(
-                driver, allow_literal_confirmation=not literal_confirmed,
-                literal_confirmation_pending=literal_confirmed,
-            )
-            if state == "literal_confirmed":
-                literal_confirmed = True
-                deadline = time.monotonic() + timeout
-                time.sleep(0.2)
-                continue
-            if state == "literal_pending":
-                time.sleep(0.2)
-                continue
-            if state is True:
-                return [], True
-            return rows, False
-        if _visible_company_no_result_message(driver):
-            return [], True
         time.sleep(0.2)
+
+
+def _submit_company_search(driver, wait, company: str, document_id: str) -> dict:
+    """Take the baseline immediately before clicking the actual search button."""
+    check_iros_search_state(driver, exact_empty_notice=True)
+    _assert_company_document(_company_result_snapshot(driver), document_id)
+    search_box = wait.until(_company_search_input_visible)
+    set_company_search_input(driver, search_box, company)
+    search_button = wait.until(EC.element_to_be_clickable(
+        (By.ID, "mf_wfm_potal_main_wfm_content_btn_conm_name_search")
+    ))
+    driver.execute_script("arguments[0].scrollIntoView(true);", search_button)
+    baseline = _company_result_snapshot(driver)
+    _assert_company_document(baseline, document_id)
+    driver.execute_script("arguments[0].click();", search_button)
+    return baseline
 
 
 def run_iros_crawler_events(
@@ -1719,14 +1855,15 @@ def run_iros_crawler_events(
                 include_closed_records=include_closed_records,
                 include_erased_names=include_erased_names,
             )
-            search_box = wait.until(_company_search_input_visible)
+            wait.until(_company_search_input_visible)
+            company_document_id = _company_result_snapshot(driver).get("document_id")
             yield log("✅ 인터넷등기소 상호검색 화면 진입 완료")
 
         for idx, company in enumerate(company_inputs):
             current_no = idx + 1
             try:
                 yield log(f"🔎 [{current_no}/{total}] {company} 검색 중...")
-                check_iros_search_state(driver)
+                check_iros_search_state(driver, exact_empty_notice=search_mode == "company")
 
                 if search_mode == "registration":
                     search_value = normalize_registration_number(company)
@@ -1785,57 +1922,35 @@ def run_iros_crawler_events(
                     yield make_event("progress", current=current_no, total=total, result_count=len(results))
                     continue
 
-                # 상호검색 로직
-                # 1차 검색은 최대 5초까지만 확인하되 결과가 뜨는 즉시 다음 단계로 넘어갑니다.
-                # 정상 데이터인데 화면 갱신이 늦은 경우에는 같은 검색어로 1회만 재검색하고
-                # 추가 최대 4초 동안 확인합니다.
-                # 검색창이 화면 갱신으로 교체되었을 수도 있으므로 매번 현재 요소를 확인합니다.
-                search_box = wait.until(_company_search_input_visible)
-                set_company_search_input(driver, search_box, company)
-
-                search_button = wait.until(
-                    EC.element_to_be_clickable(
-                        (By.ID, "mf_wfm_potal_main_wfm_content_btn_conm_name_search")
-                    )
-                )
-                driver.execute_script("arguments[0].scrollIntoView(true);", search_button)
-                driver.execute_script("arguments[0].click();", search_button)
-
+                # Compare the new result grid against the pre-click baseline.
+                baseline = _submit_company_search(driver, wait, company, company_document_id)
                 rows, explicit_no_result = wait_for_company_search_rows(
-                    driver,
-                    company,
-                    timeout=5.0,
+                    driver, company, timeout=5.0, baseline=baseline,
                 )
 
-                # '검색결과 없음'이 명확히 뜬 경우에는 불필요한 재검색을 하지 않습니다.
-                # 결과가 늦게 갱신된 것으로 보이는 경우에만 동일 검색어로 1회 재시도합니다.
                 if not rows and not explicit_no_result:
-                    late_state = check_iros_search_state(driver, allow_literal_confirmation=True)
-                    if late_state == "literal_confirmed":
-                        rows, explicit_no_result = wait_for_company_search_rows(driver, company, timeout=5.0, literal_already_confirmed=True)
-                    elif late_state is True:
-                        explicit_no_result = True
-                if not rows and not explicit_no_result:
-                    check_iros_search_state(driver)
-                    yield log(f"↻ [{current_no}/{total}] {company} — 결과 확인이 늦어 1회 재검색합니다.")
-                    search_box = wait.until(_company_search_input_visible)
-                    set_company_search_input(driver, search_box, company)
-                    search_button = wait.until(
-                        EC.element_to_be_clickable(
-                            (By.ID, "mf_wfm_potal_main_wfm_content_btn_conm_name_search")
+                    late_state = check_iros_search_state(driver, allow_literal_confirmation=True, exact_empty_notice=True)
+                    if late_state == "literal_confirmed" or late_state is True:
+                        rows, explicit_no_result = wait_for_company_search_rows(
+                            driver, company, timeout=5.0, baseline=baseline,
+                            literal_already_confirmed=late_state == "literal_confirmed",
+                            explicit_empty_notice=late_state is True,
                         )
-                    )
-                    driver.execute_script("arguments[0].click();", search_button)
+                if not rows and not explicit_no_result:
+                    yield log(f"↻ [{current_no}/{total}] {company} — 새 검색 결과 갱신을 확인하지 못해 1회 재검색합니다.")
+                    baseline = _submit_company_search(driver, wait, company, company_document_id)
                     rows, explicit_no_result = wait_for_company_search_rows(
-                        driver,
-                        company,
-                        timeout=4.0,
+                        driver, company, timeout=4.0, baseline=baseline,
                     )
 
                 if not rows:
-                    check_iros_search_state(driver)
+                    check_iros_search_state(driver, exact_empty_notice=True)
+                    _assert_company_document(_company_result_snapshot(driver), company_document_id)
                     if not explicit_no_result:
-                        raise IrosSearchInterruptedError("재검색 후에도 검색 결과를 확인하지 못했습니다. 원인을 확인하기 전에는 다음 기업으로 넘어가지 않습니다.")
+                        raise IrosSearchInterruptedError(
+                            "재검색 후에도 이번 검색의 새 결과 또는 명시적인 결과 없음 상태를 확인하지 못했습니다. "
+                            "이전 검색 결과/안내가 남아 있거나 결과표를 읽지 못한 경우일 수 있습니다."
+                        )
                     yield log(f"⏭️ [{current_no}/{total}] {company} — 검색결과 없음")
                     yield make_event("progress", current=current_no, total=total, result_count=len(results))
                     continue
@@ -1872,7 +1987,8 @@ def run_iros_crawler_events(
                     except Exception:
                         continue
 
-                check_iros_search_state(driver)
+                check_iros_search_state(driver, exact_empty_notice=True)
+                _assert_company_document(_company_result_snapshot(driver), company_document_id)
                 if count == 0:
                     raise IrosSearchInterruptedError("결과행은 있으나 유효한 기업정보를 읽지 못했습니다.")
                 yield log(f"✅ [{current_no}/{total}] {company} — {count}건")
